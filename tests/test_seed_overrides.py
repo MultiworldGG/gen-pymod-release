@@ -218,6 +218,51 @@ class Ff4feOverrideTests(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertEqual(trimmed, FF4FE_TRIMMED.encode("utf-8"))
 
+    def test_raises_beta_pillow_pin_to_floor(self) -> None:
+        beta = FF4FE_TRIMMED.replace("pillow==13.0.0", "pillow==12.1.1")
+        changes, fixed = self._apply_to(beta)
+        self.assertEqual(changes, ["raised pillow to >=13.0.0 (was ==12.1.1) in requirements.txt"])
+        self.assertEqual(fixed, FF4FE_TRIMMED.replace("pillow==13.0.0", "pillow>=13.0.0").encode("utf-8"))
+        again, unchanged = self._apply_to(fixed.decode("utf-8"))
+        self.assertEqual(again, [])
+        self.assertEqual(unchanged, fixed)
+
+    def test_trims_and_floors_unpinned_upstream_tree(self) -> None:
+        changes, fixed = self._apply_to(
+            "pillow\ncherrypy\njinja2\npymongo\nchardet\nrequests\nmarkdown\njavascripthon\n"
+            "python-dotenv\nlark\n"
+        )
+        self.assertEqual(
+            changes,
+            [
+                "removed cherrypy, jinja2, pymongo, chardet, requests, markdown, javascripthon from requirements.txt",
+                "raised pillow to >=13.0.0 (was unpinned) in requirements.txt",
+            ],
+        )
+        self.assertEqual(fixed, b"pillow>=13.0.0\npython-dotenv\nlark\n")
+
+    def test_keeps_pillow_specs_already_at_floor(self) -> None:
+        for line in ("pillow==13.0.0", "Pillow>=13.1", "pillow~=13.0", "pillow===13.0.0", "pillow==13.*",
+                     "pillow>14", "pillow-heif==0.1"):
+            with self.subTest(line=line):
+                changes, kept = self._apply_to(line + "\n")
+                self.assertEqual(changes, [])
+                self.assertEqual(kept, (line + "\n").encode("utf-8"))
+
+    def test_replaces_pillow_specs_admitting_older_versions(self) -> None:
+        for line, expected in (
+            ("pillow>=12,<14", "pillow>=13.0.0"),
+            ("pillow~=12.1", "pillow>=13.0.0"),
+            ("pillow!=13.0.0", "pillow>=13.0.0"),
+            ("pillow<=13.0.0", "pillow>=13.0.0"),
+            ("  Pillow[avif]==12.1.1 ; sys_platform == 'win32'  # imaging",
+             "  Pillow[avif]>=13.0.0 ; sys_platform == 'win32'  # imaging"),
+        ):
+            with self.subTest(line=line):
+                changes, fixed = self._apply_to(line + "\r\n")
+                self.assertEqual(len(changes), 1)
+                self.assertEqual(fixed, (expected + "\r\n").encode("utf-8"))
+
     def test_missing_requirements_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
