@@ -520,9 +520,10 @@ def build_one(apworld: str, index_entry: dict, prior_entry: Optional[dict] = Non
     override = _load_override(apworld)
     ignore_imports = frozenset(getattr(override, "IGNORE_IMPORTS", []) if override else [])
 
-    # Authored worlds/<apworld>/requirements.txt is authoritative and is never
-    # modified. Worlds without one get a transient generated file from the
-    # import scan (deleted in the finally below so the source tree stays clean).
+    # Authored worlds/<apworld>/requirements.txt is authoritative; only a seed
+    # override may edit it, transiently. Worlds without one get a transient
+    # generated file from the import scan (deleted in the finally below so the
+    # source tree stays clean).
     requirements_path = world_dir / "requirements.txt"
     has_authored_requirements = requirements_path.is_file()
     detected_deps = detect_third_party_deps(apworld, world_dir, ignore=ignore_imports)
