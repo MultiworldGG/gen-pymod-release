@@ -26,9 +26,19 @@ def load_override(apworld: str):
     return override
 
 
-# Mirrors the upstream game_watcher AUTO HINTING block at its real indentation,
-# minus the network calls, so the override's anchors match verbatim.
-PAPERMARIO_CLIENT = '''\
+# Mirror the upstream AUTO HINTING filter at its real indentation, minus the
+# network calls, so the override's anchors match verbatim.
+PAPERMARIO_CLIENT_COMMON = '''\
+def get_new_autohints(current_location, already_handled_autohints):
+    hints = []
+    for loc in location_groups["AutoHint"]:
+        if loc not in already_handled_autohints:
+            if current_location == (location_table[loc][2], location_table[loc][3]):
+                hints.append(loc)
+    return hints
+'''
+
+PAPERMARIO_CLIENT_LEGACY = '''\
 class PaperMarioClient:
     def __init__(self) -> None:
         self.autohint_stored = set()
@@ -45,17 +55,18 @@ class PaperMarioClient:
                 return hints
 '''
 
-PATCHED_FILTER = "if location_name_to_id[loc] not in self.autohint_released.union(self.autohint_stored):"
+PATCHED_COMMON_FILTER = "if location_name_to_id[loc] not in already_handled_autohints:"
+PATCHED_LEGACY_FILTER = "if location_name_to_id[loc] not in self.autohint_released.union(self.autohint_stored):"
 
 
-def instantiate_client(source: str):
+def exec_papermario(source: str, filename: str) -> dict:
     namespace = {
         "location_groups": {"AutoHint": ["Shop A", "Shop B"]},
         "location_table": {"Shop A": (0, 0, 1, 2), "Shop B": (0, 0, 1, 2)},
         "location_name_to_id": {"Shop A": 101, "Shop B": 102},
     }
-    exec(compile(source, "client.py", "exec"), namespace)
-    return namespace["PaperMarioClient"]()
+    exec(compile(source, filename, "exec"), namespace)
+    return namespace
 
 
 class PaperMarioOverrideTests(unittest.TestCase):
@@ -63,29 +74,47 @@ class PaperMarioOverrideTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.override = load_override("papermario")
 
-    def _apply_to(self, client_source: str) -> tuple[list[str], bytes]:
+    def _apply_to(self, files: dict[str, str]) -> tuple[list[str], dict[str, bytes]]:
         with tempfile.TemporaryDirectory() as tmp:
             world_dir = Path(tmp)
-            (world_dir / "client.py").write_bytes(client_source.encode("utf-8"))
+            for name, source in files.items():
+                (world_dir / name).write_bytes(source.encode("utf-8"))
             changes = self.override.apply(world_dir)
-            return changes, (world_dir / "client.py").read_bytes()
+            return changes, {name: (world_dir / name).read_bytes() for name in files}
 
-    def test_touches_only_client(self) -> None:
-        self.assertEqual(self.override.TOUCHES, ["client.py"])
+    def test_touches_both_client_layouts(self) -> None:
+        self.assertEqual(self.override.TOUCHES, ["client_common.py", "client.py"])
 
-    def test_fixture_reproduces_name_vs_id_bug(self) -> None:
-        client = instantiate_client(PAPERMARIO_CLIENT)
+    def test_fixtures_reproduce_name_vs_id_bug(self) -> None:
+        get_new_autohints = exec_papermario(PAPERMARIO_CLIENT_COMMON, "client_common.py")["get_new_autohints"]
+        self.assertEqual(get_new_autohints((1, 2), {101, 102}), ["Shop A", "Shop B"])
+
+        client = exec_papermario(PAPERMARIO_CLIENT_LEGACY, "client.py")["PaperMarioClient"]()
         client.autohint_released = {101, 102}
         self.assertEqual(client.autohint_candidates((1, 2)), ["Shop A", "Shop B"])
 
-    def test_apply_dedupes_by_location_id(self) -> None:
-        changes, patched = self._apply_to(PAPERMARIO_CLIENT)
-        self.assertEqual(changes, ["patched client.py (1 edit(s))"])
+    def test_apply_dedupes_client_common_by_location_id(self) -> None:
+        changes, files = self._apply_to({"client_common.py": PAPERMARIO_CLIENT_COMMON})
+        patched = files["client_common.py"]
+        self.assertEqual(changes, ["patched client_common.py"])
         self.assertNotIn(b"\r", patched)
-        self.assertIn(PATCHED_FILTER.encode("utf-8"), patched)
+        self.assertIn(PATCHED_COMMON_FILTER.encode("utf-8"), patched)
+        self.assertNotIn(b"if loc not in already_handled_autohints", patched)
+
+        get_new_autohints = exec_papermario(patched.decode("utf-8"), "client_common.py")["get_new_autohints"]
+        self.assertEqual(get_new_autohints((1, 2), {101, 102}), [])
+        self.assertEqual(get_new_autohints((1, 2), {101}), ["Shop B"])
+        self.assertEqual(get_new_autohints((3, 4), set()), [])
+
+    def test_apply_dedupes_legacy_client_by_location_id(self) -> None:
+        changes, files = self._apply_to({"client.py": PAPERMARIO_CLIENT_LEGACY})
+        patched = files["client.py"]
+        self.assertEqual(changes, ["patched client.py"])
+        self.assertNotIn(b"\r", patched)
+        self.assertIn(PATCHED_LEGACY_FILTER.encode("utf-8"), patched)
         self.assertNotIn(b"if loc not in self.autohint_released", patched)
 
-        client = instantiate_client(patched.decode("utf-8"))
+        client = exec_papermario(patched.decode("utf-8"), "client.py")["PaperMarioClient"]()
         client.autohint_released = {101}
         # autohint_stored becomes a list after the first scout upstream.
         client.autohint_stored = [102]
@@ -94,23 +123,102 @@ class PaperMarioOverrideTests(unittest.TestCase):
         self.assertEqual(client.autohint_candidates((1, 2)), ["Shop B"])
         self.assertEqual(client.autohint_candidates((3, 4)), [])
 
+    def test_client_common_wins_when_both_layouts_exist(self) -> None:
+        changes, files = self._apply_to({
+            "client_common.py": PAPERMARIO_CLIENT_COMMON,
+            "client.py": PAPERMARIO_CLIENT_LEGACY,
+        })
+        self.assertEqual(changes, ["patched client_common.py"])
+        self.assertEqual(files["client.py"], PAPERMARIO_CLIENT_LEGACY.encode("utf-8"))
+
     def test_drifted_anchor_raises_and_leaves_file_untouched(self) -> None:
-        drifted = PAPERMARIO_CLIENT.replace(
-            "self.autohint_released.union(self.autohint_stored)",
-            "self.autohint_released | set(self.autohint_stored)",
+        drifted = PAPERMARIO_CLIENT_COMMON.replace(
+            "if loc not in already_handled_autohints:",
+            "if loc not in set(already_handled_autohints):",
         )
         with tempfile.TemporaryDirectory() as tmp:
             world_dir = Path(tmp)
-            (world_dir / "client.py").write_bytes(drifted.encode("utf-8"))
-            with self.assertRaisesRegex(ValueError, "found 0.*drifted"):
+            (world_dir / "client_common.py").write_bytes(drifted.encode("utf-8"))
+            with self.assertRaisesRegex(ValueError, "client_common.py, found 0.*drifted"):
                 self.override.apply(world_dir)
-            self.assertEqual((world_dir / "client.py").read_bytes(), drifted.encode("utf-8"))
+            self.assertEqual((world_dir / "client_common.py").read_bytes(), drifted.encode("utf-8"))
 
     def test_ambiguous_anchor_raises(self) -> None:
         with self.assertRaisesRegex(ValueError, "found 2"):
-            self._apply_to(PAPERMARIO_CLIENT + "\n" + PAPERMARIO_CLIENT)
+            self._apply_to({"client_common.py": PAPERMARIO_CLIENT_COMMON + "\n" + PAPERMARIO_CLIENT_COMMON})
 
     def test_missing_client_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(FileNotFoundError, "client_common.py or client.py"):
+                self.override.apply(Path(tmp))
+
+
+# Upstream ships this file with CRLF endings.
+FF4FE_REQUIREMENTS = (
+    "pillow==13.0.0\r\n"
+    "cherrypy\r\n"
+    "jinja2\r\n"
+    "pymongo\r\n"
+    "chardet>=5,<6\r\n"
+    "requests\r\n"
+    "markdown\r\n"
+    "javascripthon\r\n"
+    "python-dotenv\r\n"
+    "lark\r\n"
+    "FreeEnterprise4 @ git+https://github.com/Rosalie-A/FreeEnterprise4@v8\r\n"
+)
+
+FF4FE_TRIMMED = (
+    "pillow==13.0.0\r\n"
+    "python-dotenv\r\n"
+    "lark\r\n"
+    "FreeEnterprise4 @ git+https://github.com/Rosalie-A/FreeEnterprise4@v8\r\n"
+)
+
+
+class Ff4feOverrideTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.override = load_override("ff4fe")
+
+    def _apply_to(self, requirements: str) -> tuple[list[str], bytes]:
+        with tempfile.TemporaryDirectory() as tmp:
+            world_dir = Path(tmp)
+            (world_dir / "requirements.txt").write_bytes(requirements.encode("utf-8"))
+            changes = self.override.apply(world_dir)
+            return changes, (world_dir / "requirements.txt").read_bytes()
+
+    def test_touches_only_requirements(self) -> None:
+        self.assertEqual(self.override.TOUCHES, ["requirements.txt"])
+
+    def test_apply_drops_unused_and_keeps_line_endings(self) -> None:
+        changes, trimmed = self._apply_to(FF4FE_REQUIREMENTS)
+        self.assertEqual(
+            changes,
+            ["removed cherrypy, jinja2, pymongo, chardet, requests, markdown, javascripthon from requirements.txt"],
+        )
+        self.assertEqual(trimmed, FF4FE_TRIMMED.encode("utf-8"))
+
+    def test_matches_by_canonical_name_not_line_text(self) -> None:
+        changes, trimmed = self._apply_to(
+            "CherryPy>=18\n"
+            "Jinja2 ; python_version >= '3.8'\n"
+            "requests[socks]==2.32.0\n"
+            "  Markdown~=3.5  # docs\n"
+            "requests-oauthlib\n"
+            "markdown2\n"
+            "# requests\n"
+            "pillow==13.0.0"
+        )
+        self.assertEqual(changes, ["removed CherryPy, Jinja2, requests, Markdown from requirements.txt"])
+        self.assertEqual(trimmed, b"requests-oauthlib\nmarkdown2\n# requests\npillow==13.0.0")
+
+    def test_already_trimmed_is_a_no_op(self) -> None:
+        changes, trimmed = self._apply_to(FF4FE_TRIMMED)
+        self.assertEqual(changes, [])
+        self.assertEqual(trimmed, FF4FE_TRIMMED.encode("utf-8"))
+
+    def test_missing_requirements_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
                 self.override.apply(Path(tmp))
