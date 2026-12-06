@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import textwrap
@@ -300,6 +301,43 @@ class UvDryRunInstallTests(unittest.TestCase):
             mock.patch.object(seed_wheels.shutil, "which", return_value=None),
         ):
             self.assertEqual(seed_wheels._build_python(), "missing-python")
+
+
+def gh_list(*releases: tuple[str, bool]) -> mock.Mock:
+    stdout = json.dumps([{"tagName": t, "isLatest": latest} for t, latest in releases])
+    return mock.Mock(returncode=0, stdout=stdout)
+
+
+class LatestReleaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock.patch.object(seed_wheels, "RELEASE_TAG", "worlds-wheels-2026-12-06"))
+        self.sleep = self.enterContext(mock.patch.object(seed_wheels.time, "sleep"))
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_app_latest_keeps_current_non_wheels_latest(self) -> None:
+        releases = gh_list(("worlds-wheels-2026-11-27", False), ("0.9.9b50", True), ("0.9.9b52", False))
+        with mock.patch.object(seed_wheels.subprocess, "run", return_value=releases):
+            self.assertEqual(seed_wheels._app_latest_tag(), "0.9.9b50")
+
+    def test_app_latest_skips_wheels_latest(self) -> None:
+        releases = gh_list(("worlds-wheels-2026-11-27", True), ("0.9.9b52", False))
+        with mock.patch.object(seed_wheels.subprocess, "run", return_value=releases):
+            self.assertEqual(seed_wheels._app_latest_tag(), "0.9.9b52")
+
+    def test_restore_hands_latest_back_from_wheels_release(self) -> None:
+        releases = gh_list(("worlds-wheels-2026-12-06", True), ("0.9.9b52", False))
+        edit = mock.Mock(returncode=0)
+        with mock.patch.object(seed_wheels.subprocess, "run", side_effect=[releases, edit]) as run:
+            self.assertEqual(seed_wheels._restore_latest("0.9.9b52"), 0)
+        self.sleep.assert_called_once_with(seed_wheels.LATEST_SETTLE_SECONDS)
+        self.assertEqual(run.call_args.args[0][:4], ["gh", "release", "edit", "0.9.9b52"])
+        self.assertEqual(run.call_args.args[0][-1], "--latest")
+
+    def test_restore_leaves_non_wheels_latest_alone(self) -> None:
+        releases = gh_list(("worlds-wheels-2026-12-06", False), ("0.9.9b52", True))
+        with mock.patch.object(seed_wheels.subprocess, "run", return_value=releases) as run:
+            self.assertEqual(seed_wheels._restore_latest("0.9.9b52"), 0)
+        run.assert_called_once()
 
 
 class RestoreOverrideFilesTests(unittest.TestCase):

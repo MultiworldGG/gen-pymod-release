@@ -70,7 +70,8 @@ MANIFEST_PATH = STAGING / "build_manifest.json"
 # skip check.
 DEPS_REV = 2
 
-RELEASE_TAG = os.environ.get("SEED_RELEASE_TAG") or f"worlds-wheels-{time.strftime('%Y-%m-%d')}"
+WHEELS_TAG_PREFIX = "worlds-wheels-"
+RELEASE_TAG = os.environ.get("SEED_RELEASE_TAG") or f"{WHEELS_TAG_PREFIX}{time.strftime('%Y-%m-%d')}"
 RELEASE_REPO = os.environ.get("SEED_RELEASE_REPO") or "MultiworldGG/MultiworldGG-Beta"
 RELEASE_TITLE = os.environ.get("SEED_RELEASE_TITLE") or f"World wheels {time.strftime('%Y-%m-%d')}"
 RELEASE_NOTES = os.environ.get("SEED_RELEASE_NOTES") or (
@@ -79,6 +80,9 @@ RELEASE_NOTES = os.environ.get("SEED_RELEASE_NOTES") or (
     "(or, where missing, the Index entry). These will be superseded as per-world "
     "repos take over via gen-pymod-release."
 )
+# Wheels releases must never hold "Latest". GitHub can still assign it on publish
+# despite --latest=false, so wait this long before checking and handing it back.
+LATEST_SETTLE_SECONDS = int(os.environ.get("SEED_LATEST_SETTLE_SECONDS") or 60)
 
 sys.path.insert(0, str(GEN_PYMOD / "scripts"))
 import shape_tree  # type: ignore
@@ -864,13 +868,63 @@ def cmd_upload(args: argparse.Namespace) -> int:
     # wakes Oliver to open the Index PR) fires exactly ONCE, after every wheel is
     # attached and verified. Idempotent: --draft=false on an already-published
     # release is a no-op, so a re-run that left a draft behind still publishes it.
+    app_latest = _app_latest_tag()
     print(f"Publishing release {RELEASE_TAG}...")
     publish = subprocess.run(
-        ["gh", "release", "edit", RELEASE_TAG, "--repo", RELEASE_REPO, "--draft=false"],
+        ["gh", "release", "edit", RELEASE_TAG, "--repo", RELEASE_REPO,
+         "--draft=false", "--latest=false"],
         text=True,
     )
     if publish.returncode != 0:
         print("[err] gh release edit --draft=false failed")
+        return 1
+    return _restore_latest(app_latest)
+
+
+def _is_wheels_tag(tag: str) -> bool:
+    return tag == RELEASE_TAG or tag.startswith(WHEELS_TAG_PREFIX)
+
+
+def _published_releases() -> list[dict]:
+    """Non-draft, non-prerelease releases on RELEASE_REPO, newest first."""
+    out = subprocess.run(
+        ["gh", "release", "list", "--repo", RELEASE_REPO, "--exclude-drafts",
+         "--exclude-pre-releases", "--limit", "100", "--json", "tagName,isLatest"],
+        capture_output=True, text=True,
+    )
+    return json.loads(out.stdout) if out.returncode == 0 else []
+
+
+def _latest_tag(releases: list[dict]) -> Optional[str]:
+    return next((r["tagName"] for r in releases if r["isLatest"]), None)
+
+
+def _app_latest_tag() -> Optional[str]:
+    """The release that should hold "Latest": the current one unless it is a wheels
+    release, else the newest non-wheels release."""
+    releases = _published_releases()
+    current = _latest_tag(releases)
+    if current and not _is_wheels_tag(current):
+        return current
+    return next((r["tagName"] for r in releases if not _is_wheels_tag(r["tagName"])), None)
+
+
+def _restore_latest(app_latest: Optional[str]) -> int:
+    print(f"Waiting {LATEST_SETTLE_SECONDS}s before checking the Latest release...")
+    time.sleep(LATEST_SETTLE_SECONDS)
+    current = _latest_tag(_published_releases())
+    if current is None or not _is_wheels_tag(current):
+        return 0
+    if app_latest is None:
+        print(f"[warn] {current} is Latest and no non-wheels release exists to take it back.")
+        return 0
+    print(f"{current} is Latest; handing it back to {app_latest}...")
+    restore = subprocess.run(
+        ["gh", "release", "edit", app_latest, "--repo", RELEASE_REPO, "--latest"],
+        text=True,
+    )
+    if restore.returncode != 0:
+        print(f"[err] gh release edit {app_latest} --latest failed")
         return 1
     return 0
 
